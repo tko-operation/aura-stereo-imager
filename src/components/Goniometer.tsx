@@ -5,6 +5,8 @@ import type { AuraEngine } from '@/lib/engine';
 export default function Goniometer({ engine, corr }: { engine: AuraEngine | null; corr: number }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const corrRef = useRef(corr);
+  corrRef.current = corr;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -79,7 +81,8 @@ export default function Goniometer({ engine, corr }: { engine: AuraEngine | null
 
       if (hasData) {
         const scale = R * 0.72;
-        const color = corr < 0 ? '#f87171' : corr < 0.5 ? '#fbbf24' : '#38bdf8';
+        const c = corrRef.current;
+        const color = c < 0 ? '#f87171' : c < 0.5 ? '#fbbf24' : '#38bdf8';
         ctx.fillStyle = color;
         ctx.globalAlpha = 0.75;
         const step = bufL.length > 1024 ? 2 : 1;

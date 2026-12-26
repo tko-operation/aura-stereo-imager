@@ -6,7 +6,10 @@ This repository is the **web edition** of the AURA v2.0 specification: the compl
 
 ## Live demo
 
-Deployed on Vercel from this repository (Next.js). Open the URL, press **Demo loop**, then **✦ AI Analyze**.
+- Live app: **https://aura-stereo-imager.vercel.app**
+- Source: **https://github.com/tko-operation/aura-stereo-imager**
+
+Open the URL, press **Demo loop**, then **✦ AI Analyze**.
 
 ## Quick start
 

@@ -390,7 +390,7 @@ export default function AuraApp() {
           <div className="info-grid">
             <div>
               <span>Latency</span>
-              <b>{engineState.latencyMs ? `${engineState.latencyMs.toFixed(2)} ms` : '—'}</b>
+              <b>{engineState.ready ? `${engineState.latencyMs.toFixed(2)} ms` : '—'}</b>
             </div>
             <div>
               <span>Sample rate</span>
