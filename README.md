@@ -7,9 +7,11 @@ This repository is the **web edition** of the AURA v2.0 specification: the compl
 ## Live demo
 
 - Live app: **https://aura-stereo-imager.vercel.app**
+- Guided tour (shareable walkthrough for reviewers / subscribers): **https://aura-stereo-imager.vercel.app/tour**
 - Source: **https://github.com/tko-operation/aura-stereo-imager**
+- Build prompt for the Explainer & Visual Effects layer (for Manu): [`docs/MANU_PROMPT.md`](docs/MANU_PROMPT.md)
 
-Open the URL, press **Demo loop**, then **✦ AI Analyze**.
+Open the app URL, press **Demo loop**, then **✦ AI Analyze**. Or open `/tour` to watch the 90-second auto-playing tour with animated explainers (chapter deep links: `/tour?step=bands`, `/tour?step=ai`, `/tour?step=roadmap`).
 
 ## Quick start
 
@@ -74,7 +76,8 @@ Requirements: Node 20+ (CI uses Node 22).
 ## Architecture
 
 ```
-app/                        Next.js App Router (layout, page, globals.css, icon)
+app/                        Next.js App Router (layout, page, tour/, globals.css, icon)
+docs/MANU_PROMPT.md         Marathon prompt: Explainer & Visual Effects layer brief for Manu
 public/worklet/
   aura-worklet.js           AURA DSP core: AudioWorkletProcessor (plain JS, deterministic,
                             pre-allocated buffers, zero allocations in process())
@@ -87,6 +90,10 @@ src/
     demoTrack.ts            Deterministic built-in demo loop generator
   components/
     AuraApp.tsx             State owner, presets, A/B, AI orchestration
+    tour/
+      TourApp.tsx           Shareable guided tour controller (autoplay, chapters, ?step= deep links)
+      TourVisual.tsx        Canvas scene engine: 8 animated explainer scenes
+      tourSteps.ts          Tour chapter content + durations
     TopBar.tsx              Mode / transport / analyze / global DSP switches
     SpectrumView.tsx        Interactive 5-band spectrum + AI ghost + correlation strip
     Goniometer.tsx          Vectorscope from post L/R taps

@@ -90,6 +90,9 @@ export default function TopBar(p: Props) {
           <button type="button" className="chip" onClick={p.onMic} title="Use microphone / line input">
             Mic
           </button>
+          <a className="chip" href="/tour" title="Open the shareable 90-second guided tour">
+            ✦ Tour
+          </a>
           <span className="source-name" title={p.engineState.sourceName || 'No source loaded'}>
             {p.engineState.sourceName || 'No source'}
             {p.engineState.ready && p.engineState.sampleRate ? (
