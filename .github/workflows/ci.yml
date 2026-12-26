@@ -23,3 +23,14 @@ jobs:
         run: node --check public/worklet/aura-worklet.js
       - name: Production build
         run: npm run build
+
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure native core (JUCE-free)
+        run: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+      - name: Build native tests
+        run: cmake --build native/build --config Release
+      - name: Run native null tests + AuraAI tests
+        run: ctest --test-dir native/build --output-on-failure -C Release
