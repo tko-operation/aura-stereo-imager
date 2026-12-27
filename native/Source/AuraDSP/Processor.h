@@ -7,6 +7,7 @@
 #include "BandChain.h"
 #include "Monitor.h"
 #include "DelayLine.h"
+#include "Translation.h"
 
 namespace aura::dsp {
 
@@ -35,6 +36,7 @@ public:
         dryRef_[1].prepare(kMaxLatency + 8);
         monitor_.prepare(fs);
         monitor_.reset();
+        translation_.prepare(fs, maxBlock);
     }
 
     // --- Settings ---
@@ -66,6 +68,8 @@ public:
     void setDryWet(float w)  { dryWet_ = std::clamp(w, 0.f, 1.f); }
     void setDelta(bool d)    { delta_ = d; }
     void setMonitor(Monitor m) { monitor_.mode = m; }
+    void setTranslation(TranslationMode m) { translation_.setMode(m); }
+    TranslationMode translationMode() const { return translation_.mode(); }
     void setInputGain(float g)  { inGain_ = g; }
     void setOutputGain(float g) { outGain_ = g; }
 
@@ -115,8 +119,9 @@ public:
             }
         }
 
-        // 7) Monitor + Output gain
+        // 7) Monitor + Translation Check + Output gain
         monitor_.process(l, r, n);
+        translation_.process(l, r, n);
         for (int i = 0; i < n; ++i) { l[i] *= outGain_; r[i] *= outGain_; }
     }
 
@@ -129,6 +134,7 @@ private:
     CrossoverBank xover_;
     std::array<BandChain, kMaxBands> bands_;
     MonitorMatrix monitor_;
+    TranslationEngine translation_;
 
     std::vector<float> storage_, dryL_, dryR_;
     std::array<float*, kMaxBands> bufL_{}, bufR_{};

@@ -90,6 +90,7 @@ private:
     const std::atomic<float>* phaseInv_  = nullptr;
     const std::atomic<float>* inGain_    = nullptr;
     const std::atomic<float>* outGain_   = nullptr;
+    const std::atomic<float>* translation_ = nullptr;
     const std::atomic<float>* aiAmount_  = nullptr;
     const std::atomic<float>* aiProfile_ = nullptr;
     const std::atomic<float>* aiAnalyze_ = nullptr;

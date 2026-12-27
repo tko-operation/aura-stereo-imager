@@ -172,7 +172,10 @@ native/
     BandChain.h                  Preamp -> M2S/Spread -> TruePhase -> DynWidth -> M/S Width -> PhaseLimiter, S/M/B
     Monitor.h                    Stereo / Mono / Mid / Side / Left / Right / Air (Side HP > 8 kHz)
     Processor.h                  Input -> Crossover -> bands -> Sum -> latency-compensated dry -> Dry/Wet + Delta
-                                 -> Monitor -> Output, prepare(), latencySamples(), setXoverFreqs()
+                                 -> Monitor -> Translation Check -> Output, prepare(), latencySamples(), setXoverFreqs()
+    Translation.h                Translation Check (listen-only): Off / Phone / Laptop / BT Mono / Club PA;
+                                 RBJ HP/LP bands, per-channel filters, cross-talk comb, soft limiter, comb+allpass room
+    AutomationPlayer.h           sample-accurate playback of a WidthLane curve (binary search + interpolation)
   Source/AuraAI/                 header-only AI layer (namespace aura::ai)
     AiTypes.h                    ProfileId (Club/Pop/Organic/CustomRef), Algo (MS/M2S), Suggestion, BandLocks, Params (POD)
     SpscRing.h                   lock-free SPSC ring, audio thread -> worker thread, drop-oldest when full
@@ -184,12 +187,24 @@ native/
     Apply.h                      applySuggestion(): Lock + Amount; log-lerp freqs, linear widths, algo/spread at >= 0.5
     Analyzer.h                   worker thread, request/cancel-by-busy, 1.5 s time guard, 10 s audio budget,
                                  seqlock double-buffer snapshot (latest()), AURA_NO_THREADS for WASM/inline
+    Fft.h                        in-place radix-2 FFT (float, re/im planes), precomputed twiddles + bit reversal
+    Profiles.h                   shared band geometry (kNumBands=5, kNumABands=40 log bands, bandRange), BandStats,
+                                 sumBands(), profileWidthAt/profileTargetAt (width w -> side fraction w^2/(1+w^2))
+    Doctor.h                     Stereo Doctor: 6 checks (AntiPhaseBand, BassWidth, BalanceDrift, UltraLowSide,
+                                 CombDelay, OverWideHighs), 0-100 score, ParamSnapshot fixes (width + PhaseLimiter only),
+                                 estimateDelayMs (300-3000 Hz cross-correlation), centerStability
+    WidthTimeline.h              AURA Paint capture: extractWidthLane() 8k FFT, 100 ms hop -> 10 width points/s/band
+    ProfileClassifier.h          Auto-Profile MLP (86 -> 32 tanh -> 3 softmax), buildClassifierInput(), fallback -1
+    ProfileClassifierWeights.h   generated weights header (shipped placeholder: kClsTrained = false)
   Source/AuraPlugin/             JUCE 8 wrapper (optional)
     AuraParameters.h             APVTS schema, all spec parameters with stable IDs
     AuraProcessor.h/.cpp         AudioProcessor: parameter -> DSP targets, latency report, state v1, generic editor,
                                  AI Assist wiring (feed -> request -> apply -> APVTS)
   Tests/main_nulltest.cpp        T1-T9 (null, deletion, mono invariant, limiter, FIR, response, topology, monitor, bypass)
   Tests/ai_demo.cpp              synthetic psytrance mix -> analyze -> ASCII spectrum + suggestion; Lock/Amount checks
+  Tests/main_nextlevel.cpp       Doctor / Translation / Paint / Auto-Profile checks (30 checks)
+  tools/export_features_main.cpp  raw f32le stereo -> CSV feature row (86 features + label)
+  tools/train_classifier.py      CSV -> ProfileClassifierWeights.h (numpy softmax-regression MLP, held-out check)
 ```
 
 ### Build and test (core + AI, no JUCE needed)
@@ -261,6 +276,47 @@ AuraAiDemo (`ctest` test `aura_aidemo`, synthetic 6 s psytrance mix @ 48 kHz):
 ALL PASSED (0 failures)
 ```
 
+AuraNextTests (`ctest` test `aura_nexttests`, 30 checks, observed):
+
+```
+== Stereo Doctor ==
+[PASS] analysis valid (anti-phase noise)
+[PASS] anti-phase -> fix: PhaseLimiter on + width <= 0.9
+[PASS] wide bass (55 Hz in quadrature) -> fix: mono bass width[0] = 0
+[PASS] delay 0.5 ms (R late) -> estimate +-0.1 ms
+[PASS] CombDelay issue reported (value ~ 0.5 ms)
+[PASS] mono noise -> score 100, no issues
+[PASS] L/R 6 dB drift -> BalanceDrift reported (report only)
+== Translation Check ==
+[PASS] default mode Off
+[PASS] Phone: L == R (single speaker)
+       Phone attenuation 100 Hz vs 1 kHz: -37.2 dB
+[PASS] Phone: 100 Hz attenuated > 20 dB vs 1 kHz
+[PASS] Off: bit-exact passthrough
+[PASS] Laptop
+[PASS] BT Mono
+[PASS] Club PA
+[PASS] Processor: Phone folded to mono (after Monitor)
+[PASS] Processor: Off -> identity at default params
+== AURA Paint ==
+[PASS] lane valid, >= 10 points
+[PASS] 100 ms hop, starts at 0
+[PASS] constant-width signal -> ~constant lane per band
+[PASS] band below profile monoBelowHz forced to 0
+[PASS] player at t=0 returns first point
+[PASS] player midpoint interpolation exact
+[PASS] player clamps after last point
+[PASS] player disabled -> unity gains
+[PASS] advance() moves position
+== Auto-Profile ==
+[PASS] classifier input finite, rho in (0,1)
+[PASS] untrained weights -> -1 (manual fallback)
+[PASS] trained path (toy weights) -> class 0
+[PASS] invalid features -> -1
+
+ALL PASSED (0 failures)
+```
+
 Why the numbers are far below the spec limits: the band sum is algebraically `xd` (LP stack + subtraction) and Delta compares against the same latency-compensated dry reference, so only float rounding remains (-80 dBFS per spec, -120 dB used here). T6 guards the FIR lowpass response itself (an inverted window would pass the null tests but destroy the crossover). `emcc --compile-only` checks are noted in `native/CMakeLists.txt` but were not run here (no Emscripten installed).
 
 ### Fixes and additions vs. the original header drop
@@ -272,6 +328,11 @@ Why the numbers are far below the spec limits: the band sum is algebraically `xd
 - **No `-ffast-math` / `/fp:fast`** in the core flags: keeps NaN/Inf semantics and bit-reproducible tests; `-O2/-O3` still applies.
 - **`Processor::setXoverFreqs()`**: sets all four crossovers at once (sorted, clamped ascending) for host automation.
 - **Tests**: T1-T5 from the drop, T2 extended to all 15 3/4-band masks, plus T6 FIR response, T7 topology, T8 monitor modes, T9 bypass exactness and Dry/Wet 0. The drop's expected printout was not real output; the values above are what the tests actually print.
+- **AuraNextTests (four next-level features)** — see the observed output below. C++ details:
+  - **Stereo Doctor** (`Doctor.h`): six checks; fixes only touch `width` and `PhaseLimiter` (`ParamSnapshot`), `BalanceDrift` and `CombDelay` are report-only because the plugin has no balance parameter and TruePhase is unipolar. `estimateDelayMs` uses an 8192-pt FFT cross-spectrum (300-3000 Hz) + IFFT peak; `bandRange` uses the 40-band log axis with edges at the current crossovers (bass < 113 Hz = bands below `bandIndexForHz(113)`).
+  - **Translation Check** (`AuraDSP/Translation.h` + Processor patch): Off / Phone / Laptop / BT Mono / Club PA, inserted after the Monitor matrix and before Output gain. Laptop now uses one filter chain per channel (the drop shared one chain and noted it as a compromise); Phone's make-up gain is `1/tanh(1.5)` as its comment says (the drop's literal 0.6106 was inconsistent with that comment); `prepare()` calls `designPaReverb()` itself; the mode-switch fade is a real 64-sample ramp (the drop only faded the last `fade_` samples set to 64).
+  - **AURA Paint** (`WidthTimeline.h` + `AuraDSP/AutomationPlayer.h`): `extractWidthLane()` gives 10 points/s per band using profile targets derived from `Profile::base` (`profileTargetAt`), with `Profile::monoBelowHz` added to the genre table. The 3-frame smoothing uses a copy of the lane so the moving average is symmetric (the drop wrote in place, weighting the previous point twice).
+  - **Auto-Profile** (`ProfileClassifier.h` + `ProfileClassifierWeights.h` + tools): the analysis band axis is the existing 40 log bands, so the input is 86 features (rho[40] + logE[40] + 6), not 66; the training script matches. Weights are a shipped placeholder with `kClsTrained = false` (classify returns -1 -> manual profile). `defaultClassifierWeights()` returns a static reference so `ProfileClassifier`'s stored reference cannot dangle. `export_features` and `train_classifier.py` were exercised end-to-end on synthetic data (90 rows, 87 CSV columns, header 43 KB, generated header compiled with `-Werror -fno-exceptions -fno-rtti`, classify returned class 0 prob 0.959); the 100 % accuracy printed there is meaningless because the data was synthetic jitter.
 - **AuraAI layer (the AI Assist edition)**: replaced the first C++ mirror with the full AI layer drop — `AiTypes` (POD Suggestion/BandLocks/Params), `SpscRing` (lock-free SPSC, drop-oldest), `FeatureExtractor` (16 kHz decimation, 256-pt FFT, 40 log bands, Pearson, flux transients), `GenreProfiles` (Club/Pop/Organic/CustomRef), `SuggestEngine` (valley crossovers, widths, M2S for mono bands, phase warnings), `Apply` (Lock + Amount), `Analyzer` (worker thread, time guard, seqlock snapshot). Fixes vs. the drop: `kPi` resolved as `aura::dsp::kPi`; side/mid average computed as a true average (the drop initialised it to -60 and divided at the end, which made the mono/M2S threshold depend on band count); `Analyzer::latest()` uses a real seqlock (odd/even sequence) instead of an unsynchronised double-buffer read; the time-budget loop stops when `got >= budgetSec` (the drop wrapped a negative value to `size_t`); `reset()` clears the previous-magnitude frame; `applySuggestion` returns exactly on `amount = 0` (no log/exp round-trip); the demo resizes the synth buffers, resolves `kPi`, re-feeds the ring before the profile comparison (the ring is consumed by the first analysis), and prints `\n` instead of literal `\\n`.
 
 ### JUCE 8 wrapper (optional)
@@ -287,12 +348,16 @@ This fetches JUCE 8.0.9 with FetchContent. Built on macOS (Release) -> `native/b
 - `AU/AuraStereoImager.component`
 - `Standalone/AuraStereoImager.app`
 
-The wrapper registers the complete APVTS schema (95 parameters, stable IDs `b{1..5}_*`, `xover_*`, `drywet`, `delta`, `monitor`, ...; state XML with `stateVersion = 1`), declares a stereo main bus plus an optional stereo sidechain bus, reports latency to the host (`0` for LR4, `512` for Linear FIR, updated on type change) and opens `GenericAudioProcessorEditor`. Wired to the DSP: crossover type and freqs, per-band width, Dynamic Width threshold/range, Phase Limiter on/speed, Preamp, Solo/Mute/Bypass, band enabled (Deletion), Algorithm (MS/M2S/Spread/TruePhase -> M2SSpread/TruePhase targets), Dry/Wet, Delta, Monitor, Mono Check, Phase Invert, Input/Output gain. AI Assist is wired into the plugin: `processBlock()` feeds the input audio into `aura::ai::Analyzer` (lock-free push, no allocation); a rising edge on `ai_analyze` starts a background analysis with the selected `ai_profile`; the finished suggestion is posted to the message thread, blended with the current state using `ai_amount` (0-100 %) and `b*_lock` (locked bands keep width and protect both edge frequencies), and written back to the APVTS (`xover_freq*`, `b*_width`, `b*_algo`, `b*_spread`); then the trigger resets itself. `lastAiSuggestion()` exposes the phase-warning bits and the suggested curve to an editor. Registered in the schema but not yet wired into the v1 DSP: `oversampling`, `oversampling_render`, `extsc_*`, `global_link`, `mode`, `b*_depth` (Depth is a v1.5 stage). The built plugins were not installed into DAW folders and were not run through a DAW, `pluginval` or `auval`.
+The wrapper registers the complete APVTS schema (98 parameters, stable IDs `b{1..5}_*`, `xover_*`, `drywet`, `delta`, `monitor`, `translation`, `ai_profile`, `ai_analyze`, ...; state XML with `stateVersion = 1`), declares a stereo main bus plus an optional stereo sidechain bus, reports latency to the host (`0` for LR4, `512` for Linear FIR, updated on type change) and opens `GenericAudioProcessorEditor`. Wired to the DSP: crossover type and freqs, per-band width, Dynamic Width threshold/range, Phase Limiter on/speed, Preamp, Solo/Mute/Bypass, band enabled (Deletion), Algorithm (MS/M2S/Spread/TruePhase -> M2SSpread/TruePhase targets), Dry/Wet, Delta, Monitor, **Translation Check** (`translation`: Off/Phone/Laptop/BT Mono/Club PA), Mono Check, Phase Invert, Input/Output gain. AI Assist is wired into the plugin: `processBlock()` feeds the input audio into `aura::ai::Analyzer` (lock-free push, no allocation); a rising edge on `ai_analyze` starts a background analysis with the selected `ai_profile`; the finished suggestion is posted to the message thread, blended with the current state using `ai_amount` (0-100 %) and `b*_lock` (locked bands keep width and protect both edge frequencies), and written back to the APVTS (`xover_freq*`, `b*_width`, `b*_algo`, `b*_spread`); then the trigger resets itself. `lastAiSuggestion()` exposes the phase-warning bits and the suggested curve to an editor. Registered in the schema but not yet wired into the v1 DSP: `oversampling`, `oversampling_render`, `extsc_*`, `global_link`, `mode`, `b*_depth` (Depth is a v1.5 stage). The built plugins were not installed into DAW folders and were not run through a DAW, `pluginval` or `auval`.
 
 ### Known limits of the native v1 core
 
 - FIR redesign is blocking in `setTopology` and convolution is O(n * taps) (reference implementation); production needs a background coefficient thread + atomic swap + dual-bank crossfade and partitioned FFT convolution.
 - Depth, Hybrid crossover, Oversampling and External Sidechain are not in the native DSP yet (the `BandChain::process` sidechain pointer and the APVTS IDs are ready). The AI layer and its background-thread/lock-free FIFO are done; the visual AI ghost curve in the editor is still open (the generic editor shows parameters only).
+- **Stereo Doctor**: `Diagnose` runs on demand with an audio window (the drop's signature: Features + current freqs + raw window + ParamSnapshot). `BalanceDrift` and `CombDelay` are reports only (no balance parameter, unipolar TruePhase). Fixes propose band width / PhaseLimiter state; they are not yet applied from the plugin's generic editor (no Doctor button yet).
+- **Translation Check**: Club PA is an impressionistic model (7 ms comb + 3 combs + allpass), not an acoustics simulation. The plugin has no separate render path, so the selected model is audible in offline renders too when enabled; set it to Off for printing.
+- **AURA Paint**: the native side has the capture (`extractWidthLane`) and the sample-accurate player (`AutomationPlayer`); they are not yet wired into `Processor`/APVTS, there is no VST3 automation write, and the web canvas editor was not built.
+- **Auto-Profile**: shipped weights are a placeholder (`kClsTrained = false`), so classify() returns -1 and the plugin keeps the manual profile. The training pipeline was only smoke-tested on synthetic data; real accuracy needs >= ~30 labelled tracks per profile.
 - TruePhase is unipolar (R delayed vs. L); bipolar +/-10 ms needs a symmetric buffer.
 - Emscripten compile check requires `emcc` (not installed in this workspace).
 
@@ -302,7 +367,9 @@ The wrapper registers the complete APVTS schema (95 parameters, stable IDs `b{1.
 
 - **Now (web edition v2.0)**: full 5-band chain, AI heuristic assistant, presets, delta, LRMSA, goniometer, split views, oversampling 2×/4×.
   - **Done (native core v1)**: JUCE-free `AuraDSP` + `AuraAI` in C++20 with native tests (T1-T9, AI demo), JUCE 8 wrapper with full APVTS schema + state recall producing VST3/AU/Standalone; AI Assist wired into the plugin (feed -> analyze -> Lock/Amount apply -> APVTS).
-- **Next (native)**: custom JUCE editor (spectrum with AI ghost curve + Apply button, band cards, goniometer), Depth stage, Oversampling 2x-16x (realtime/offline), External Sidechain wiring, Hybrid crossover, non-blocking FIR (background thread + dual-bank crossfade, partitioned FFT), bipolar TruePhase, AAX (after Avid licensing), pluginval/auval in CI, DAW & sample-rate matrices, reference-track AI profile (CustomRef: drop a reference track, extract its features, suggest the difference), optional quantized ONNX model (< 500 KB) with heuristic fallback.
+- **Done (native, next-level layer)**: Stereo Doctor (diagnose + fixes), Translation Check (4 speaker models + Off) in Processor and the JUCE `translation` parameter, AURA Paint capture + AutomationPlayer, Auto-Profile MLP + export/train tools (placeholder weights).
+- **Next (native)**: custom JUCE editor (spectrum with AI ghost curve + Apply button, Doctor button + report panel, Translate selector, Paint lane editor, band cards, goniometer), apply Doctor fixes from the plugin, wire Paint lane into Processor/APVTS (+ VST3 automation write), balance parameter + bipolar TruePhase (then BalanceDrift/CombDelay fixes), train Auto-Profile on real labelled tracks and auto-select the profile, Depth stage, Oversampling 2x-16x (realtime/offline), External Sidechain wiring, Hybrid crossover, non-blocking FIR (background thread + dual-bank crossfade, partitioned FFT), AAX (after Avid licensing), pluginval/auval in CI, DAW & sample-rate matrices, reference-track AI profile (CustomRef), optional quantized ONNX model (< 500 KB) with heuristic fallback.
+- **Next (web)**: Doctor report in the Deep Dive top bar, Translation Check listening switch + tour step, Paint canvas editor; the current web app has none of the four features yet.
 - **WASM**: compile the same C++ core with Emscripten (check `emcc --compile-only` in CI) and swap it under the existing AudioWorklet UI.
 
 See the original v2.0 product specification for the complete parameter schema, acceptance criteria and performance targets.

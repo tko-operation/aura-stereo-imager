@@ -59,6 +59,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout() {
     layout.add(makeFloat("ai_amount", "AI Amount", 0.f, 100.f, 100.f, 1.0f, "%"));
     layout.add(makeChoice("ai_profile", "AI Profile", { "Club / Psytrance", "Modern Pop", "Organic / Acoustic", "Custom Reference" }, 0));
     layout.add(makeBool("ai_analyze", "AI Analyze (trigger)", false));
+    layout.add(makeChoice("translation", "Translation Check", { "Off", "Phone", "Laptop", "BT Mono", "Club PA" }, 0));
     layout.add(makeChoice("mode", "Mode", { "AI Assist", "Deep Dive" }, 1));
 
     // ---- Per-band parameters (registered for all versions, stable IDs) ----
@@ -135,6 +136,7 @@ void AuraAudioProcessor::cacheParameterPointers() {
     phaseInv_  = apvts.getRawParameterValue("phase_invert");
     inGain_    = apvts.getRawParameterValue("in_gain");
     outGain_   = apvts.getRawParameterValue("out_gain");
+    translation_ = apvts.getRawParameterValue("translation");
     aiAmount_  = apvts.getRawParameterValue("ai_amount");
     aiProfile_ = apvts.getRawParameterValue("ai_profile");
     aiAnalyze_ = apvts.getRawParameterValue("ai_analyze");
@@ -224,6 +226,10 @@ void AuraAudioProcessor::applyParameters() {
         mon = static_cast<aura::dsp::Monitor>(m);
     }
     dsp.setMonitor(mon);
+
+    // Translation Check (listen-only speaker model, after the Monitor matrix)
+    dsp.setTranslation(static_cast<aura::dsp::TranslationMode>(
+        juce::jlimit(0, 4, int(std::lround(translation_ ? translation_->load() : 0.f)))));
 
     dsp.setInputGain(juce::Decibels::decibelsToGain(inGain_ ? inGain_->load() : 0.f));
     dsp.setOutputGain(juce::Decibels::decibelsToGain(outGain_ ? outGain_->load() : 0.f));

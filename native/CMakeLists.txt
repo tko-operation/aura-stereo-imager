@@ -43,6 +43,14 @@ add_executable(AuraAiDemo Tests/ai_demo.cpp)
 target_link_libraries(AuraAiDemo PRIVATE AuraAI Threads::Threads)
 add_test(NAME aura_aidemo COMMAND AuraAiDemo)
 
+add_executable(AuraNextTests Tests/main_nextlevel.cpp)
+target_link_libraries(AuraNextTests PRIVATE AuraAI)
+add_test(NAME aura_nexttests COMMAND AuraNextTests)
+
+# Auto-Profile feature export (raw f32le stereo -> CSV row)
+add_executable(export_features tools/export_features_main.cpp)
+target_link_libraries(export_features PRIVATE AuraAI)
+
 # WASM portability guard (when Emscripten is available):
 #   emcc -DAURA_NO_THREADS --compile-only -std=c++20 -I Source -x c++ Source/AuraDSP/Processor.h
 #   emcc -DAURA_NO_THREADS --compile-only -std=c++20 -I Source -x c++ Source/AuraAI/Analyzer.h
