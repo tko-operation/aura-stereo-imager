@@ -158,7 +158,7 @@ CI (`.github/workflows/ci.yml`) runs typecheck, DSP tests, worklet syntax check,
 
 ```
 native/
-  CMakeLists.txt                 AuraDSP + AuraAI interface libs, AuraNullTests, AuraAiTests, optional AuraPlugin (JUCE 8)
+  CMakeLists.txt                 AuraDSP + AuraAI interface libs, AuraNullTests, AuraAiDemo, optional AuraPlugin (JUCE 8)
   Source/AuraDSP/                header-only DSP core (namespace aura::dsp)
     DspTypes.h                   constants (kPi, kMaxBands=5, kMaxXovers=4)
     SmoothedParam.h              one-pole parameter smoothing (~30 ms)
@@ -174,16 +174,22 @@ native/
     Processor.h                  Input -> Crossover -> bands -> Sum -> latency-compensated dry -> Dry/Wet + Delta
                                  -> Monitor -> Output, prepare(), latencySamples(), setXoverFreqs()
   Source/AuraAI/                 header-only AI layer (namespace aura::ai)
-    AiTypes.h                    profiles (Club / Pop / Organic), Features, Suggestion, CurrentParams, warning flags
-    FeatureExtractor.h           16 kHz box resample, radix-2 FFT STFT, global Pearson correlation, onset density,
-                                 bass share, M/S power ratio, per-band correlation/level
-    SuggestEngine.h              profile selection, valley-based crossovers, width/depth/PhaseLimiter suggestions,
-                                 warnings, applySuggestion() with Lock + Amount interpolation (log for freqs)
+    AiTypes.h                    ProfileId (Club/Pop/Organic/CustomRef), Algo (MS/M2S), Suggestion, BandLocks, Params (POD)
+    SpscRing.h                   lock-free SPSC ring, audio thread -> worker thread, drop-oldest when full
+    FeatureExtractor.h           16 kHz decimation + anti-alias LP, 256-pt radix-2 FFT STFT, 40 log bands (20 Hz-20 kHz)
+                                 mid/side, global Pearson correlation, spectral-flux transients (adaptive 3-sigma)
+    GenreProfiles.h              4 profiles: crossover search ranges, base widths, mono-band spread
+    SuggestEngine.h              pure function: spectral valleys -> crossovers (ascending, min 2.2x), widths from
+                                 side/mid + correlation, M2S for mono bands, phase warnings, confidence
+    Apply.h                      applySuggestion(): Lock + Amount; log-lerp freqs, linear widths, algo/spread at >= 0.5
+    Analyzer.h                   worker thread, request/cancel-by-busy, 1.5 s time guard, 10 s audio budget,
+                                 seqlock double-buffer snapshot (latest()), AURA_NO_THREADS for WASM/inline
   Source/AuraPlugin/             JUCE 8 wrapper (optional)
     AuraParameters.h             APVTS schema, all spec parameters with stable IDs
-    AuraProcessor.h/.cpp         AudioProcessor: parameter -> DSP targets, latency report, state v1, generic editor
+    AuraProcessor.h/.cpp         AudioProcessor: parameter -> DSP targets, latency report, state v1, generic editor,
+                                 AI Assist wiring (feed -> request -> apply -> APVTS)
   Tests/main_nulltest.cpp        T1-T9 (null, deletion, mono invariant, limiter, FIR, response, topology, monitor, bypass)
-  Tests/main_aitest.cpp          A1-A6 (features, profiles, warnings, fallback, apply/lock/amount)
+  Tests/ai_demo.cpp              synthetic psytrance mix -> analyze -> ASCII spectrum + suggestion; Lock/Amount checks
 ```
 
 ### Build and test (core + AI, no JUCE needed)
@@ -207,9 +213,52 @@ Observed on macOS / AppleClang 21 (Release, `-Wall -Wextra -Wpedantic -Werror -f
 [PASS] T7 topology mapping (single + multi deletion)
 [PASS] T8 monitor: Left/Right/Mono/Side
 [PASS] T9 bypass exact + Dry/Wet 0 == dry (LR4 & FIR)
-AI: A1 club features (frames=124, corr=0.93, ms=-13.6 dB, onsets/s=7.2, bass=0.93) -> Club / Psytrance
-    freqs 145/870/3300/6100, widths 30/70/115/80/75; A3 mono -> Organic; A4 anti-phase -> warning;
-    A5 short buffer -> defaults; A6 amount 0/50/100 + locks -> all pass.
+```
+
+AuraAiDemo (`ctest` test `aura_aidemo`, synthetic 6 s psytrance mix @ 48 kHz):
+
+```
+[PASS] silent signal -> low confidence
+[PASS] out-of-phase -> phase warning
+[PASS] out-of-phase -> width narrows
+[PASS] requestAnalysis Club
+[PASS] second request is rejected while running
+[PASS] latest() snapshot available
+
+=== AURA AI Analyze — track: synthetic psytrance mix (6 s @ 48k) ===
+  measured: dur 6.0 s | corr 0.84 | mid -6.6 dB | side -17.2 dB | transients 0.5/s
+
+  spectrum |      @   @ @ @@@@@@@@@@@@@@@@@@@@@     |
+  xover    |        V             V       V     V   |
+  band   width                  algo     spread     warn
+  Low     0.55                MS        0.0 ms    0
+  MidLow  0.80                MS        0.0 ms    0
+  Mid     1.00                MS        0.0 ms    0
+  HiMid   1.25                MS        0.0 ms    0
+  Hi      1.45                MS        0.0 ms    0
+  xover: 87 / 900 / 3877 / 10928 Hz   confidence 0.75   [Club / Psytrance]
+[PASS] suggested crossovers are ascending
+[PASS] Low band is suggested narrow
+[PASS] locked band keeps its width (amount=1)
+[PASS] free band gets the suggestion (amount=1)
+[PASS] amount=0 -> no change
+[PASS] frequencies interpolate on log scale
+
+  Apply example (Club, amount=0.7, Mid locked):
+    xover1:    120 ->     96 Hz
+    xover2:    700 ->    700 Hz
+    xover3:   2500 ->   2500 Hz
+    xover4:   7000 ->   9561 Hz
+    Low    width 1.00 -> 0.69 
+    MidLow width 1.00 -> 0.86 
+    Mid    width 1.00 -> 1.00 (LOCK)
+    HiMid  width 1.00 -> 1.17 
+    Hi     width 1.00 -> 1.32 
+
+  Modern Pop         xover 103/1158/4608/10928 Hz  widths 0.70 0.90 1.00 1.15 1.35  conf 0.75
+  Organic / Acoustic xover 206/1600/6000/13200 Hz  widths 0.85 0.95 1.00 1.10 1.25  conf 0.75
+
+ALL PASSED (0 failures)
 ```
 
 Why the numbers are far below the spec limits: the band sum is algebraically `xd` (LP stack + subtraction) and Delta compares against the same latency-compensated dry reference, so only float rounding remains (-80 dBFS per spec, -120 dB used here). T6 guards the FIR lowpass response itself (an inverted window would pass the null tests but destroy the crossover). `emcc --compile-only` checks are noted in `native/CMakeLists.txt` but were not run here (no Emscripten installed).
@@ -223,7 +272,7 @@ Why the numbers are far below the spec limits: the band sum is algebraically `xd
 - **No `-ffast-math` / `/fp:fast`** in the core flags: keeps NaN/Inf semantics and bit-reproducible tests; `-O2/-O3` still applies.
 - **`Processor::setXoverFreqs()`**: sets all four crossovers at once (sorted, clamped ascending) for host automation.
 - **Tests**: T1-T5 from the drop, T2 extended to all 15 3/4-band masks, plus T6 FIR response, T7 topology, T8 monitor modes, T9 bypass exactness and Dry/Wet 0. The drop's expected printout was not real output; the values above are what the tests actually print.
-- **AuraAI** (new, JUCE-free): the C++ mirror of the web `src/lib/ai.ts` - same profiles, valley search, correlation factors, PhaseLimiter enable rule, warnings, and `applySuggestion` with Lock + Amount. Uses its own radix-2 FFT and is deterministic (A1/A2 re-run equality).
+- **AuraAI layer (the AI Assist edition)**: replaced the first C++ mirror with the full AI layer drop — `AiTypes` (POD Suggestion/BandLocks/Params), `SpscRing` (lock-free SPSC, drop-oldest), `FeatureExtractor` (16 kHz decimation, 256-pt FFT, 40 log bands, Pearson, flux transients), `GenreProfiles` (Club/Pop/Organic/CustomRef), `SuggestEngine` (valley crossovers, widths, M2S for mono bands, phase warnings), `Apply` (Lock + Amount), `Analyzer` (worker thread, time guard, seqlock snapshot). Fixes vs. the drop: `kPi` resolved as `aura::dsp::kPi`; side/mid average computed as a true average (the drop initialised it to -60 and divided at the end, which made the mono/M2S threshold depend on band count); `Analyzer::latest()` uses a real seqlock (odd/even sequence) instead of an unsynchronised double-buffer read; the time-budget loop stops when `got >= budgetSec` (the drop wrapped a negative value to `size_t`); `reset()` clears the previous-magnitude frame; `applySuggestion` returns exactly on `amount = 0` (no log/exp round-trip); the demo resizes the synth buffers, resolves `kPi`, re-feeds the ring before the profile comparison (the ring is consumed by the first analysis), and prints `\n` instead of literal `\\n`.
 
 ### JUCE 8 wrapper (optional)
 
@@ -238,12 +287,12 @@ This fetches JUCE 8.0.9 with FetchContent. Built on macOS (Release) -> `native/b
 - `AU/AuraStereoImager.component`
 - `Standalone/AuraStereoImager.app`
 
-The wrapper registers the complete APVTS schema (95 parameters, stable IDs `b{1..5}_*`, `xover_*`, `drywet`, `delta`, `monitor`, ...; state XML with `stateVersion = 1`), declares a stereo main bus plus an optional stereo sidechain bus, reports latency to the host (`0` for LR4, `512` for Linear FIR, updated on type change) and opens `GenericAudioProcessorEditor`. Wired to the DSP: crossover type and freqs, per-band width, Dynamic Width threshold/range, Phase Limiter on/speed, Preamp, Solo/Mute/Bypass, band enabled (Deletion), Algorithm (MS/M2S/Spread/TruePhase -> M2SSpread/TruePhase targets), Dry/Wet, Delta, Monitor, Mono Check, Phase Invert, Input/Output gain. Registered in the schema but not yet wired into the v1 DSP: `oversampling`, `oversampling_render`, `extsc_*`, `global_link`, `ai_amount`, `mode`, `b*_depth` (Depth is a v1.5 stage) and `b*_lock` (AI/UI level). The built plugins were not installed into DAW folders and were not run through a DAW, `pluginval` or `auval`.
+The wrapper registers the complete APVTS schema (95 parameters, stable IDs `b{1..5}_*`, `xover_*`, `drywet`, `delta`, `monitor`, ...; state XML with `stateVersion = 1`), declares a stereo main bus plus an optional stereo sidechain bus, reports latency to the host (`0` for LR4, `512` for Linear FIR, updated on type change) and opens `GenericAudioProcessorEditor`. Wired to the DSP: crossover type and freqs, per-band width, Dynamic Width threshold/range, Phase Limiter on/speed, Preamp, Solo/Mute/Bypass, band enabled (Deletion), Algorithm (MS/M2S/Spread/TruePhase -> M2SSpread/TruePhase targets), Dry/Wet, Delta, Monitor, Mono Check, Phase Invert, Input/Output gain. AI Assist is wired into the plugin: `processBlock()` feeds the input audio into `aura::ai::Analyzer` (lock-free push, no allocation); a rising edge on `ai_analyze` starts a background analysis with the selected `ai_profile`; the finished suggestion is posted to the message thread, blended with the current state using `ai_amount` (0-100 %) and `b*_lock` (locked bands keep width and protect both edge frequencies), and written back to the APVTS (`xover_freq*`, `b*_width`, `b*_algo`, `b*_spread`); then the trigger resets itself. `lastAiSuggestion()` exposes the phase-warning bits and the suggested curve to an editor. Registered in the schema but not yet wired into the v1 DSP: `oversampling`, `oversampling_render`, `extsc_*`, `global_link`, `mode`, `b*_depth` (Depth is a v1.5 stage). The built plugins were not installed into DAW folders and were not run through a DAW, `pluginval` or `auval`.
 
 ### Known limits of the native v1 core
 
 - FIR redesign is blocking in `setTopology` and convolution is O(n * taps) (reference implementation); production needs a background coefficient thread + atomic swap + dual-bank crossfade and partitioned FFT convolution.
-- Depth, Hybrid crossover, Oversampling, External Sidechain and the AI background-thread/lock-free FIFO are not in the native DSP yet (the `BandChain::process` sidechain pointer and the APVTS IDs are ready).
+- Depth, Hybrid crossover, Oversampling and External Sidechain are not in the native DSP yet (the `BandChain::process` sidechain pointer and the APVTS IDs are ready). The AI layer and its background-thread/lock-free FIFO are done; the visual AI ghost curve in the editor is still open (the generic editor shows parameters only).
 - TruePhase is unipolar (R delayed vs. L); bipolar +/-10 ms needs a symmetric buffer.
 - Emscripten compile check requires `emcc` (not installed in this workspace).
 
@@ -252,8 +301,8 @@ The wrapper registers the complete APVTS schema (95 parameters, stable IDs `b{1.
 > The spec targets a native plugin first; this repo delivers the web/WASM-style edition end to end. The same DSP structure maps 1:1 to C++.
 
 - **Now (web edition v2.0)**: full 5-band chain, AI heuristic assistant, presets, delta, LRMSA, goniometer, split views, oversampling 2×/4×.
-- **Done (native core v1)**: JUCE-free `AuraDSP` + `AuraAI` in C++20 with native tests (T1-T9, A1-A6), JUCE 8 wrapper with full APVTS schema + state recall producing VST3/AU/Standalone.
-- **Next (native)**: custom JUCE editor (spectrum, band cards, goniometer), AI worker thread + lock-free FIFO in the plugin, Depth stage, Oversampling 2x-16x (realtime/offline), External Sidechain wiring, Hybrid crossover, non-blocking FIR (background thread + dual-bank crossfade, partitioned FFT), bipolar TruePhase, AAX (after Avid licensing), pluginval/auval in CI, DAW & sample-rate matrices, reference-track AI profile, optional quantized ONNX model (< 500 KB) with heuristic fallback.
+  - **Done (native core v1)**: JUCE-free `AuraDSP` + `AuraAI` in C++20 with native tests (T1-T9, AI demo), JUCE 8 wrapper with full APVTS schema + state recall producing VST3/AU/Standalone; AI Assist wired into the plugin (feed -> analyze -> Lock/Amount apply -> APVTS).
+- **Next (native)**: custom JUCE editor (spectrum with AI ghost curve + Apply button, band cards, goniometer), Depth stage, Oversampling 2x-16x (realtime/offline), External Sidechain wiring, Hybrid crossover, non-blocking FIR (background thread + dual-bank crossfade, partitioned FFT), bipolar TruePhase, AAX (after Avid licensing), pluginval/auval in CI, DAW & sample-rate matrices, reference-track AI profile (CustomRef: drop a reference track, extract its features, suggest the difference), optional quantized ONNX model (< 500 KB) with heuristic fallback.
 - **WASM**: compile the same C++ core with Emscripten (check `emcc --compile-only` in CI) and swap it under the existing AudioWorklet UI.
 
 See the original v2.0 product specification for the complete parameter schema, acceptance criteria and performance targets.

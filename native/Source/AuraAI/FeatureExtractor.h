@@ -1,186 +1,177 @@
 #pragma once
-// Deterministic DSP feature extraction for the AuraAI layer (JUCE-free).
-// No exceptions, no RTTI, no threads, no I/O. Same input -> same features.
-#include <vector>
 #include <array>
+#include <vector>
+#include <complex>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
-#include <cstdint>
-#include "AiTypes.h"
+#include "../AuraDSP/DspTypes.h"
 
 namespace aura::ai {
 
-namespace detail {
+using aura::dsp::kPi;
 
-inline constexpr double kPi = 3.14159265358979323846;
-inline constexpr double kTargetSr = 16000.0;
-inline constexpr int    kFftN = 1024;
-inline constexpr int    kHop  = 512;
-inline constexpr int    kMaxSeconds = 30;
-inline constexpr int    kMaxSamples16k = kMaxSeconds * int(kTargetSr);
-inline constexpr int    kFramesPerChunk = 48;
+inline constexpr int    kLogBands  = 40;      // 20 Hz .. 20 kHz, ~1/4 octave
+inline constexpr double kBandLoHz  = 20.0;
+inline constexpr double kBandHiHz  = 20000.0;
 
-inline float clampf(float v, float lo, float hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
+inline int bandIndexForHz(double hz) noexcept {
+    const double x = std::log(std::max(hz, 1.0) / kBandLoHz) / std::log(kBandHiHz / kBandLoHz);
+    return std::clamp(int(x * kLogBands), 0, kLogBands - 1);
+}
+inline double bandCenterHz(int b) noexcept {
+    return kBandLoHz * std::pow(kBandHiHz / kBandLoHz, (double(b) + 0.5) / kLogBands);
 }
 
-// In-place radix-2 FFT (n must be a power of two).
-inline void fft(std::vector<float>& re, std::vector<float>& im) {
-    const int n = int(re.size());
-    int j = 0;
-    for (int i = 1; i < n; ++i) {
-        int bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) { std::swap(re[size_t(i)], re[size_t(j)]); std::swap(im[size_t(i)], im[size_t(j)]); }
-    }
-    for (int len = 2; len <= n; len <<= 1) {
-        const double ang = -2.0 * kPi / double(len);
-        const int half = len >> 1;
-        for (int i = 0; i < n; i += len) {
-            for (int k = 0; k < half; ++k) {
-                const double a = ang * double(k);
-                const float wr = float(std::cos(a));
-                const float wi = float(std::sin(a));
-                const int u = i + k;
-                const int v = u + half;
-                const float tr = re[size_t(v)] * wr - im[size_t(v)] * wi;
-                const float ti = re[size_t(v)] * wi + im[size_t(v)] * wr;
-                re[size_t(v)] = re[size_t(u)] - tr;
-                im[size_t(v)] = im[size_t(u)] - ti;
-                re[size_t(u)] += tr;
-                im[size_t(u)] += ti;
-            }
-        }
-    }
-}
+struct Features {
+    double durationSec = 0.0;
+    double globalCorr = 1.0;      // Pearson L/R
+    double midRmsDb   = -120.0;
+    double sideRmsDb  = -120.0;
+    double transientPerSec = 0.0;
+    std::array<double, kLogBands> bandMidDb{};
+    std::array<double, kLogBands> bandSideDb{};
+};
 
-// Box-average resample one channel down to 16 kHz.
-inline void downsample(const float* src, int srcLen, double srcSr, std::vector<float>& out, int maxOut) {
-    const double step = srcSr / kTargetSr;
-    const int outLen = std::min(maxOut, int(double(srcLen) / step));
-    out.assign(size_t(std::max(outLen, 0)), 0.f);
-    for (int i = 0; i < outLen; ++i) {
-        const int s = int(double(i) * step);
-        int e = int(double(i + 1) * step);
-        if (e <= s) e = s + 1;
-        if (e > srcLen) e = srcLen;
-        if (s >= srcLen) break;
-        double sum = 0.0;
-        for (int j = s; j < e; ++j) sum += double(src[j]);
-        out[size_t(i)] = float(sum / double(e - s));
-    }
-}
-
-} // namespace detail
-
+// Features from raw stereo (fs), decimated to ~16 kHz.
+// push() does not allocate. Deterministic.
 class FeatureExtractor {
 public:
-    // Extract features from a stereo buffer (L/R may be the same pointer for mono).
-    // Uses at most kMaxSeconds (30 s) from the start of the buffer.
-    static Features extract(const float* L, const float* R, int numSamples, double sampleRate) {
-        Features f{};
-        if (!L || numSamples <= 0 || sampleRate <= 0.0) return f;
-        if (!R) R = L;
-
-        const int maxBase = std::min(numSamples, int(sampleRate * detail::kMaxSeconds));
-        std::vector<float> mono(static_cast<size_t>(maxBase)), side(static_cast<size_t>(maxBase));
-        for (int i = 0; i < maxBase; ++i) {
-            const float l = L[i], r = R[i];
-            mono[size_t(i)] = 0.5f * (l + r);
-            side[size_t(i)] = 0.5f * (l - r);
-        }
-        std::vector<float> m16, s16;
-        detail::downsample(mono.data(), maxBase, sampleRate, m16, detail::kMaxSamples16k);
-        detail::downsample(side.data(), maxBase, sampleRate, s16, detail::kMaxSamples16k);
-        const int n = std::min(int(m16.size()), int(s16.size()));
-        if (n < detail::kFftN) {
-            f.durationSec = double(n) / detail::kTargetSr;
-            f.frames = 0;
-            return f;
-        }
-
-        // ---- global Pearson correlation on L = m+s, R = m-s ----
-        double sumL = 0, sumR = 0, sumLL = 0, sumRR = 0, sumLR = 0;
-        for (int i = 0; i < n; ++i) {
-            const double l = double(m16[size_t(i)]) + double(s16[size_t(i)]);
-            const double r = double(m16[size_t(i)]) - double(s16[size_t(i)]);
-            sumL += l; sumR += r;
-            sumLL += l * l; sumRR += r * r; sumLR += l * r;
-        }
-        const double covN = double(n) * sumLR - sumL * sumR;
-        const double varN = std::sqrt(std::max(0.0, double(n) * sumLL - sumL * sumL) *
-                                      std::max(0.0, double(n) * sumRR - sumR * sumR));
-        f.globalCorr = varN > 1e-12 ? detail::clampf(float(covN / varN), -1.f, 1.f) : 0.f;
-
-        // ---- STFT feature extraction ----
-        const int N = detail::kFftN, hop = detail::kHop, half = N / 2;
-        std::vector<float> hann(static_cast<size_t>(N));
-        for (int i = 0; i < N; ++i)
-            hann[size_t(i)] = float(0.5 - 0.5 * std::cos(2.0 * detail::kPi * double(i) / double(N - 1)));
-
-        f.pM.assign(size_t(half + 1), 0.f);
-        f.pS.assign(size_t(half + 1), 0.f);
-        std::vector<float> reM(static_cast<size_t>(N)), imM(static_cast<size_t>(N)),
-                            reS(static_cast<size_t>(N)), imS(static_cast<size_t>(N));
-        std::vector<float> energies;
-        const int frames = (n - N) / hop + 1;
-        energies.reserve(size_t(frames));
-
-        for (int fr = 0; fr < frames; ++fr) {
-            const int off = fr * hop;
-            for (int i = 0; i < N; ++i) {
-                const float w = hann[size_t(i)];
-                reM[size_t(i)] = m16[size_t(off + i)] * w;
-                imM[size_t(i)] = 0.f;
-                reS[size_t(i)] = s16[size_t(off + i)] * w;
-                imS[size_t(i)] = 0.f;
-            }
-            detail::fft(reM, imM);
-            detail::fft(reS, imS);
-            for (int k = 0; k <= half; ++k) {
-                f.pM[size_t(k)] += reM[size_t(k)] * reM[size_t(k)] + imM[size_t(k)] * imM[size_t(k)];
-                f.pS[size_t(k)] += reS[size_t(k)] * reS[size_t(k)] + imS[size_t(k)] * imS[size_t(k)];
-            }
-            // frame energy for onset detection (mono, every 4th sample)
-            float e = 0.f;
-            for (int i = 0; i < N; i += 4) { const float v = m16[size_t(off + i)]; e += v * v; }
-            energies.push_back(e / float(N / 4));
-        }
-        f.frames = frames;
-        f.binHz = float(detail::kTargetSr / double(N));
-
-        f.pTot.assign(size_t(half + 1), 0.f);
-        double totM = 0.0, totS = 0.0;
-        for (int k = 0; k <= half; ++k) {
-            f.pTot[size_t(k)] = f.pM[size_t(k)] + f.pS[size_t(k)];
-            totM += f.pM[size_t(k)];
-            totS += f.pS[size_t(k)];
-        }
-        f.msRatioDb = float(10.0 * std::log10((totS + 1e-20) / (totM + 1e-20)));
-
-        // ---- onset density ----
-        int onsets = 0;
-        const int prevCount = 4;
-        for (int fr = prevCount; fr < int(energies.size()); ++fr) {
-            float prev = 0.f;
-            for (int j = 1; j <= prevCount; ++j) prev += energies[size_t(fr - j)];
-            prev /= float(prevCount);
-            if (energies[size_t(fr)] > prev * 1.5f && energies[size_t(fr)] > 1e-5f) ++onsets;
-        }
-        f.durationSec = double(n) / detail::kTargetSr;
-        f.transientDensity = float(onsets) / float(std::max(0.1, f.durationSec));
-
-        // ---- bass share (< 150 Hz) ----
-        const int bassBin = std::max(1, int(std::lround(150.0 / double(f.binHz))));
-        double bassE = 0.0, allE = 0.0;
-        for (int k = 1; k <= half; ++k) {
-            allE += f.pTot[size_t(k)];
-            if (k <= bassBin) bassE += f.pTot[size_t(k)];
-        }
-        f.bassShare = allE > 0.0 ? float(bassE / allE) : 0.f;
-        return f;
+    void prepare(double fs) {
+        fs_ = fs;
+        dec_   = std::max(1, int(std::lround(fs / 16000.0)));
+        decFs_ = fs / double(dec_);
+        const double fc = decFs_ * 0.45;                 // anti-alias before decimation
+        lpA_ = float(1.0 - std::exp(-2.0 * kPi * fc / fs));
+        fftN_ = 256; hop_ = 128;
+        hann_.resize(size_t(fftN_));
+        for (int i = 0; i < fftN_; ++i)
+            hann_[size_t(i)] = float(0.5 * (1.0 - std::cos(2.0 * kPi * i / (fftN_ - 1))));
+        frameMid_.assign(size_t(fftN_), 0.f);
+        frameSide_.assign(size_t(fftN_), 0.f);
+        fftBuf_.assign(size_t(fftN_), {});
+        prevMidMag_.assign(size_t(fftN_ / 2), 0.f);
+        prevSideMag_.assign(size_t(fftN_ / 2), 0.f);
+        reset();
     }
+    void reset() noexcept {
+        lpL_ = lpR_ = 0.f; decPhase_ = 0; pos_ = 0;
+        n_ = 0; sL_ = sR_ = sLL_ = sRR_ = sLR_ = sM2_ = sS2_ = 0.0;
+        bandMidE_.fill(0.0); bandSideE_.fill(0.0);
+        frames_ = 0; onsets_ = 0;
+        fluxMean_ = 0.0; fluxM2_ = 0.0; lastOnset_ = -1e9;
+        std::fill(frameMid_.begin(), frameMid_.end(), 0.f);
+        std::fill(frameSide_.begin(), frameSide_.end(), 0.f);
+        std::fill(prevMidMag_.begin(), prevMidMag_.end(), 0.f);
+        std::fill(prevSideMag_.begin(), prevSideMag_.end(), 0.f);
+    }
+
+    // one raw sample (audio or worker thread)
+    inline void push(float l, float r) noexcept {
+        lpL_ += lpA_ * (l - lpL_);
+        lpR_ += lpA_ * (r - lpR_);
+        if (++decPhase_ >= dec_) { decPhase_ = 0; processDec_(lpL_, lpR_); }
+    }
+
+    void finalize(Features& f) noexcept {
+        f.durationSec = n_ / decFs_;
+        if (n_ > 2.0) {
+            const double num = n_ * sLR_ - sL_ * sR_;
+            const double den = std::sqrt(std::max((n_ * sLL_ - sL_ * sL_) *
+                                                  (n_ * sRR_ - sR_ * sR_), 1e-12));
+            f.globalCorr = std::clamp(num / den, -1.0, 1.0);
+            f.midRmsDb  = 10.0 * std::log10(std::max(sM2_ / n_, 1e-12));
+            f.sideRmsDb = 10.0 * std::log10(std::max(sS2_ / n_, 1e-12));
+        }
+        const double nf = std::max(double(frames_), 1.0);
+        for (int b = 0; b < kLogBands; ++b) {
+            f.bandMidDb[size_t(b)]  = 10.0 * std::log10(std::max(bandMidE_[size_t(b)]  / nf, 1e-12));
+            f.bandSideDb[size_t(b)] = 10.0 * std::log10(std::max(bandSideE_[size_t(b)] / nf, 1e-12));
+        }
+        f.transientPerSec = (f.durationSec > 0.0) ? double(onsets_) / f.durationSec : 0.0;
+    }
+
+private:
+    inline void processDec_(float l, float r) noexcept {
+        const double m = 0.5 * (double(l) + r);
+        const double s = 0.5 * (double(l) - r);
+        n_ += 1.0;
+        sL_ += l; sR_ += r; sLL_ += double(l) * l; sRR_ += double(r) * r; sLR_ += double(l) * r;
+        sM2_ += m * m; sS2_ += s * s;
+        frameMid_[size_t(pos_)]  = float(m);
+        frameSide_[size_t(pos_)] = float(s);
+        if (++pos_ == fftN_) {
+            pos_ -= hop_;
+            std::memmove(frameMid_.data(),  frameMid_.data()  + hop_, size_t(fftN_ - hop_) * sizeof(float));
+            std::memmove(frameSide_.data(), frameSide_.data() + hop_, size_t(fftN_ - hop_) * sizeof(float));
+            computeFrame_();
+        }
+    }
+
+    void computeFrame_() noexcept {
+        // Mid spectrum + flux
+        for (int i = 0; i < fftN_; ++i) fftBuf_[size_t(i)] = {frameMid_[size_t(i)] * hann_[size_t(i)], 0.f};
+        fftInplace_(fftBuf_);
+        double flux = 0.0;
+        for (int k = 1; k <= fftN_ / 2; ++k) {
+            const float mag = std::abs(fftBuf_[size_t(k)]);
+            bandMidE_[size_t(bandIndexForHz(double(k) * decFs_ / fftN_))] += double(mag) * mag;
+            const float pm = prevMidMag_[size_t(k - 1)];
+            if (mag > pm) flux += mag - pm;
+            prevMidMag_[size_t(k - 1)] = mag;
+        }
+        // Side spectrum
+        for (int i = 0; i < fftN_; ++i) fftBuf_[size_t(i)] = {frameSide_[size_t(i)] * hann_[size_t(i)], 0.f};
+        fftInplace_(fftBuf_);
+        for (int k = 1; k <= fftN_ / 2; ++k) {
+            const float mag = std::abs(fftBuf_[size_t(k)]);
+            bandSideE_[size_t(bandIndexForHz(double(k) * decFs_ / fftN_))] += double(mag) * mag;
+            prevSideMag_[size_t(k - 1)] = mag;
+        }
+        // transient = spectral flux above an adaptive threshold
+        ++frames_;
+        const double delta = flux - fluxMean_;
+        fluxMean_ += delta / double(frames_);
+        fluxM2_   += delta * (flux - fluxMean_);
+        const double var  = (frames_ > 1) ? fluxM2_ / double(frames_ - 1) : 1e-12;
+        const double tNow = double(frames_) * hop_ / decFs_;
+        if (frames_ > 8 && flux > fluxMean_ + 3.0 * std::sqrt(var) + 1e-6 &&
+            tNow - lastOnset_ > 0.03) { ++onsets_; lastOnset_ = tNow; }
+    }
+
+    void fftInplace_(std::vector<std::complex<float>>& a) noexcept {
+        const size_t n = a.size();
+        for (size_t i = 1, j = 0; i < n; ++i) {
+            size_t bit = n >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) std::swap(a[i], a[j]);
+        }
+        for (size_t len = 2; len <= n; len <<= 1) {
+            const float ang = float(-2.0 * kPi / double(len));
+            const std::complex<float> wlen(std::cos(ang), std::sin(ang));
+            for (size_t i = 0; i < n; i += len) {
+                std::complex<float> w(1.f);
+                for (size_t k = 0; k < len / 2; ++k) {
+                    const auto u = a[i + k];
+                    const auto v = a[i + k + len / 2] * w;
+                    a[i + k] = u + v;
+                    a[i + k + len / 2] = u - v;
+                    w *= wlen;
+                }
+            }
+        }
+    }
+
+    double fs_ = 44100.0, decFs_ = 16000.0;
+    int dec_ = 3, decPhase_ = 0, fftN_ = 256, hop_ = 128, pos_ = 0;
+    float lpA_ = 0.1f, lpL_ = 0.f, lpR_ = 0.f;
+    double n_ = 0, sL_ = 0, sR_ = 0, sLL_ = 0, sRR_ = 0, sLR_ = 0, sM2_ = 0, sS2_ = 0;
+    std::vector<float> hann_, frameMid_, frameSide_, prevMidMag_, prevSideMag_;
+    std::vector<std::complex<float>> fftBuf_;
+    std::array<double, kLogBands> bandMidE_{}, bandSideE_{};
+    uint64_t frames_ = 0, onsets_ = 0;
+    double fluxMean_ = 0.0, fluxM2_ = 0.0, lastOnset_ = -1e9;
 };
 
 } // namespace aura::ai

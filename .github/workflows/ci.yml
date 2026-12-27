@@ -32,5 +32,5 @@ jobs:
         run: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
       - name: Build native tests
         run: cmake --build native/build --config Release
-      - name: Run native null tests + AuraAI tests
+      - name: Run native tests (null + AuraAI demo)
         run: ctest --test-dir native/build --output-on-failure -C Release

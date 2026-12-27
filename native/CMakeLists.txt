@@ -38,13 +38,15 @@ add_executable(AuraNullTests Tests/main_nulltest.cpp)
 target_link_libraries(AuraNullTests PRIVATE AuraDSP)
 add_test(NAME aura_nulltests COMMAND AuraNullTests)
 
-add_executable(AuraAiTests Tests/main_aitest.cpp)
-target_link_libraries(AuraAiTests PRIVATE AuraAI)
-add_test(NAME aura_aitests COMMAND AuraAiTests)
+find_package(Threads REQUIRED)
+add_executable(AuraAiDemo Tests/ai_demo.cpp)
+target_link_libraries(AuraAiDemo PRIVATE AuraAI Threads::Threads)
+add_test(NAME aura_aidemo COMMAND AuraAiDemo)
 
 # WASM portability guard (when Emscripten is available):
-#   emcc --compile-only -std=c++20 -I Source -x c++ Source/AuraDSP/Processor.h
-#   emcc --compile-only -std=c++20 -I Source -x c++ Source/AuraAI/SuggestEngine.h
+#   emcc -DAURA_NO_THREADS --compile-only -std=c++20 -I Source -x c++ Source/AuraDSP/Processor.h
+#   emcc -DAURA_NO_THREADS --compile-only -std=c++20 -I Source -x c++ Source/AuraAI/Analyzer.h
+#   emcc -DAURA_NO_THREADS --compile-only -std=c++20 -I Source -x c++ Source/AuraAI/Apply.h
 
 # ---------------------------------------------------------------------------
 # Optional JUCE 8 plugin wrapper: VST3 + AU (Standalone also built on desktop)
@@ -84,5 +86,6 @@ if (AURA_BUILD_JUCE)
     target_link_libraries(AuraPlugin PRIVATE
         juce::juce_audio_utils
         juce::juce_audio_processors
-        juce::juce_gui_basics)
+        juce::juce_gui_basics
+        Threads::Threads)
 endif()

@@ -57,6 +57,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout() {
     layout.add(makeFloat("in_gain", "Input Gain", -24.f, 24.f, 0.f, 1.0f, "dB"));
     layout.add(makeFloat("out_gain", "Output Gain", -24.f, 24.f, 0.f, 1.0f, "dB"));
     layout.add(makeFloat("ai_amount", "AI Amount", 0.f, 100.f, 100.f, 1.0f, "%"));
+    layout.add(makeChoice("ai_profile", "AI Profile", { "Club / Psytrance", "Modern Pop", "Organic / Acoustic", "Custom Reference" }, 0));
+    layout.add(makeBool("ai_analyze", "AI Analyze (trigger)", false));
     layout.add(makeChoice("mode", "Mode", { "AI Assist", "Deep Dive" }, 1));
 
     // ---- Per-band parameters (registered for all versions, stable IDs) ----
@@ -89,9 +91,21 @@ AuraAudioProcessor::AuraAudioProcessor()
           .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       apvts(*this, nullptr, "PARAMS", createParameterLayout()) {
     cacheParameterPointers();
+    aiAnalyzeParam_ = dynamic_cast<juce::AudioParameterBool*>(apvts.getParameter("ai_analyze"));
+    ai_.setDoneCallback([this](const aura::ai::Suggestion& s) {
+        auto alive = alive_;
+        juce::MessageManager::callAsync([this, alive, s] {
+            if (!alive->load()) return;
+            applyAiSuggestion(s);                // writes APVTS; smoothing is handled by the DSP layer
+            if (aiAnalyzeParam_) aiAnalyzeParam_->setValueNotifyingHost(0.f); // re-arm the trigger
+        });
+    });
 }
 
-AuraAudioProcessor::~AuraAudioProcessor() = default;
+AuraAudioProcessor::~AuraAudioProcessor() {
+    alive_->store(false);
+    ai_.shutdown();
+}
 
 void AuraAudioProcessor::cacheParameterPointers() {
     for (int i = 0; i < aura::dsp::kMaxBands; ++i) {
@@ -109,6 +123,7 @@ void AuraAudioProcessor::cacheParameterPointers() {
         b.mute      = apvts.getRawParameterValue(bandId(i, "mute"));
         b.bypass    = apvts.getRawParameterValue(bandId(i, "bypass"));
         b.enabled   = apvts.getRawParameterValue(bandId(i, "enabled"));
+        b.lock      = apvts.getRawParameterValue(bandId(i, "lock"));
     }
     xoverType_ = apvts.getRawParameterValue("xover_type");
     for (int i = 0; i < aura::dsp::kMaxXovers; ++i)
@@ -120,9 +135,11 @@ void AuraAudioProcessor::cacheParameterPointers() {
     phaseInv_  = apvts.getRawParameterValue("phase_invert");
     inGain_    = apvts.getRawParameterValue("in_gain");
     outGain_   = apvts.getRawParameterValue("out_gain");
-    // NOTE: oversampling, extsc_*, global_link, ai_amount, mode, b*_depth and
-    // b*_lock are registered in the schema but not wired into the v1 DSP yet
-    // (Depth, Oversampling and External SC are v1.5 stages).
+    aiAmount_  = apvts.getRawParameterValue("ai_amount");
+    aiProfile_ = apvts.getRawParameterValue("ai_profile");
+    aiAnalyze_ = apvts.getRawParameterValue("ai_analyze");
+    // NOTE: oversampling, extsc_*, global_link, mode and b*_depth are registered
+    // in the schema but not wired into the v1 DSP yet (v1.5 stages).
 }
 
 void AuraAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
@@ -131,9 +148,50 @@ void AuraAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     dsp.prepare(fs_, maxBlock_);
     setLatencySamples(dsp.latencySamples());
     applyParameters();
+    ai_.prepare(fs_, 30); // 30 s ring, ~1.4M stereo frames
 }
 
-void AuraAudioProcessor::releaseResources() {}
+void AuraAudioProcessor::releaseResources() { ai_.shutdown(); }
+
+void AuraAudioProcessor::requestAiAnalysis() {
+    const int prof = aiProfile_ ? juce::jlimit(0, 3, int(std::lround(aiProfile_->load()))) : 0;
+    ai_.requestAnalysis(static_cast<aura::ai::ProfileId>(prof));
+}
+
+void AuraAudioProcessor::applyAiSuggestion(const aura::ai::Suggestion& s) {
+    // 1) current plugin state + band locks from the UI/APVTS
+    aura::ai::Params cur{};
+    aura::ai::BandLocks locks{};
+    for (int k = 0; k < aura::dsp::kMaxXovers; ++k)
+        cur.freqs[size_t(k)] = xoverFreq_[k] ? xoverFreq_[k]->load() : 1000.f;
+    for (int i = 0; i < aura::dsp::kMaxBands; ++i) {
+        const auto& b = bands_[size_t(i)];
+        locks.band[size_t(i)] = b.lock && b.lock->load() > 0.5f;
+        cur.widths[size_t(i)]  = b.width  ? b.width->load() / 100.f : 1.f;
+        cur.algo[size_t(i)]    = (b.algo && b.algo->load() > 0.5f) ? aura::ai::AlgoM2S : aura::ai::AlgoMS;
+        cur.spreadMs[size_t(i)] = b.spread ? b.spread->load() : 0.f;
+    }
+    // 2) blend with the suggestion; amount 0 = no change, 1 = full suggestion
+    const float amount = (aiAmount_ ? aiAmount_->load() : 100.f) / 100.f;
+    const aura::ai::Params next = aura::ai::applySuggestion(cur, s, locks, amount);
+
+    // 3) write back to APVTS (the DSP smooths the changes in applyParameters())
+    auto setParam = [this](const juce::String& id, float plain) {
+        if (auto* p = apvts.getParameter(id)) {
+            const auto& r = p->getNormalisableRange();
+            p->setValueNotifyingHost(r.convertTo0to1(juce::jlimit(r.start, r.end, plain)));
+        }
+    };
+    for (int k = 0; k < aura::dsp::kMaxXovers; ++k)
+        setParam("xover_freq" + juce::String(k + 1), next.freqs[size_t(k)]);
+    for (int i = 0; i < aura::dsp::kMaxBands; ++i) {
+        setParam(bandId(i, "width"), next.widths[size_t(i)] * 100.f);
+        setParam(bandId(i, "algo"), next.algo[size_t(i)] == aura::ai::AlgoM2S ? 1.f : 0.f);
+        setParam(bandId(i, "spread"), next.spreadMs[size_t(i)]);
+    }
+    lastSuggestion_ = s;
+    hasSuggestion_ = true;
+}
 
 bool AuraAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
     // Main input/output must be stereo; the sidechain bus may be stereo or disabled.
@@ -217,9 +275,17 @@ void AuraAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
     float* r = buffer.getWritePointer(1);
     const bool invert = phaseInv_ && phaseInv_->load() > 0.5f;
 
+    // Rising edge on ai_analyze starts a background analysis of the latest audio.
+    const bool trig = aiAnalyze_ && aiAnalyze_->load() > 0.5f;
+    if (trig && !lastAnalyzeTrigger_)
+        ai_.requestAnalysis(static_cast<aura::ai::ProfileId>(
+            aiProfile_ ? juce::jlimit(0, 3, int(std::lround(aiProfile_->load()))) : 0));
+    lastAnalyzeTrigger_ = trig;
+
     // Process in chunks that fit the pre-allocated DSP block size.
     for (int off = 0; off < numSamples; off += maxBlock_) {
         const int n = juce::jmin(maxBlock_, numSamples - off);
+        ai_.feed(l + off, r + off, n); // lock-free push of the input audio
         dsp.process(l + off, r + off, n);
         if (invert) {
             for (int i = 0; i < n; ++i) { l[off + i] = -l[off + i]; r[off + i] = -r[off + i]; }

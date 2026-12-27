@@ -1,163 +1,88 @@
+// SuggestEngine.h — pure function, no side effects, no allocation.
 #pragma once
-// Heuristic suggestion engine for the AuraAI layer (JUCE-free).
-// Mirrors the web edition's analyzeBuffer/Suggestion/applySuggestion logic:
-// profile selection -> spectral-valley crossover freqs -> band correlation/
-// level -> per-band width/depth/PhaseLimiter suggestion -> warnings.
-// applySuggestion interpolates toward the suggestion with Lock + Amount.
 #include <cmath>
+#include <cstdio>
 #include <algorithm>
-#include <array>
 #include "AiTypes.h"
 #include "FeatureExtractor.h"
+#include "GenreProfiles.h"
 
 namespace aura::ai {
 
-inline float niceFreq(float f) {
-    if (f < 200.f)  return std::round(f / 5.f) * 5.f;
-    if (f < 1000.f) return std::round(f / 10.f) * 10.f;
-    if (f < 5000.f) return std::round(f / 50.f) * 50.f;
-    return std::round(f / 100.f) * 100.f;
-}
+class SuggestEngine {
+public:
+    static void suggest(const Features& f, ProfileId id, Suggestion& out) noexcept {
+        const Profile& p = profileFor(id);
+        std::snprintf(out.profileName, sizeof(out.profileName), "%s", p.name);
+        out.freqs = {150.f, 800.f, 3000.f, 8000.f};
+        out.widths.fill(1.f);
+        out.algo.fill(AlgoMS);
+        out.spreadMs.fill(0.f);
+        out.phaseWarnings = 0;
 
-// Spectral valley: smoothed power minimum inside [lo, hi] with a small bias to the fallback.
-inline float findValley(const std::vector<float>& pTot, float binHz,
-                        float lo, float hi, float fallback) {
-    const int nBins = int(pTot.size());
-    float bestF = fallback;
-    float bestScore = 1e30f;
-    for (float f = lo; f <= hi; f *= 1.04f) {
-        const int k0 = std::max(1, int(std::floor((f * 0.9f) / binHz)));
-        const int k1 = std::min(nBins - 1, int(std::ceil((f * 1.1f) / binHz)) + 1);
-        float sum = 0.f;
-        int cnt = 0;
-        for (int k = k0; k <= k1; ++k) { sum += pTot[size_t(k)]; ++cnt; }
-        const float val = sum / float(std::max(1, cnt));
-        const float score = val * (1.f + 0.08f * std::fabs(std::log(f / fallback)));
-        if (score < bestScore) { bestScore = score; bestF = f; }
-    }
-    return niceFreq(detail::clampf(bestF, lo, hi));
-}
+        const double level = (f.midRmsDb + 55.0) / 25.0; // -55 dB -> 0, -30 dB -> 1
+        out.confidence = float(std::clamp(
+            std::min(f.durationSec / 8.0, 1.0) * std::clamp(level, 0.05, 1.0), 0.0, 1.0));
+        if (f.durationSec < 0.5 || f.midRmsDb < -60.0) { out.confidence = 0.05f; return; }
 
-inline void computeBandCorr(const Features& ft, const std::array<float, kNumXovers>& freqs,
-                            std::array<float, kNumBands>& bandCorr,
-                            std::array<float, kNumBands>& bandLevelDb) {
-    const float binHz = ft.binHz > 0.f ? ft.binHz : (float(detail::kTargetSr) / float(detail::kFftN));
-    const int half = int(ft.pM.size()) - 1;
-    const std::array<float, kNumBands + 1> edges = {
-        20.f, freqs[0], freqs[1], freqs[2], freqs[3], 20000.f
-    };
-    for (int b = 0; b < kNumBands; ++b) {
-        const int k0 = std::max(0, int(std::floor(edges[size_t(b)] / binHz)));
-        const int k1 = std::min(half, int(std::ceil(edges[size_t(b) + 1] / binHz)));
-        float pm = 0.f, ps = 0.f;
-        for (int k = k0; k <= k1 && k <= half; ++k) {
-            pm += ft.pM[size_t(k)];
-            ps += ft.pS[size_t(k)];
+        // 3-tap smoothing of the spectrum
+        std::array<double, kLogBands> sm{};
+        for (int b = 0; b < kLogBands; ++b) {
+            const double a = f.bandMidDb[size_t(std::max(b - 1, 0))];
+            const double c = f.bandMidDb[size_t(std::min(b + 1, kLogBands - 1))];
+            sm[size_t(b)] = (a + 2.0 * f.bandMidDb[size_t(b)] + c) * 0.25;
         }
-        const float c = (pm + ps) > 1e-16f ? (pm - ps) / (pm + ps) : 0.f;
-        bandCorr[size_t(b)] = detail::clampf(c, -1.f, 1.f);
-        bandLevelDb[size_t(b)] = 10.f * std::log10(pm + ps + 1e-20f);
+
+        // Crossovers = spectral valleys inside the profile's search ranges
+        for (int k = 0; k < 4; ++k) {
+            const int bLo = bandIndexForHz(p.ranges[size_t(k)][0]);
+            const int bHi = bandIndexForHz(p.ranges[size_t(k)][1]);
+            int best = bLo;
+            double bestV = sm[size_t(bLo)];
+            for (int b = bLo + 1; b <= bHi; ++b)
+                if (sm[size_t(b)] < bestV) { bestV = sm[size_t(b)]; best = b; }
+            out.freqs[size_t(k)] = float(bandCenterHz(best));
+        }
+        // Force ascending order + minimum spacing 2.2x
+        for (int k = 1; k < 4; ++k) {
+            float fq = out.freqs[size_t(k)];
+            fq = std::max(fq, out.freqs[size_t(k - 1)] * 2.2f);
+            fq = std::min(fq, float(p.ranges[size_t(k)][1]));
+            out.freqs[size_t(k)] = fq;
+        }
+
+        // Per-band widths: band side/mid ratio + global correlation
+        const int edge[6] = {0,
+            bandIndexForHz(out.freqs[0]), bandIndexForHz(out.freqs[1]),
+            bandIndexForHz(out.freqs[2]), bandIndexForHz(out.freqs[3]), kLogBands};
+        for (int i = 0; i < 5; ++i) {
+            double sideMid = 0.0;
+            int cnt = 0;
+            for (int b = edge[i]; b < edge[i + 1]; ++b) {
+                sideMid += f.bandSideDb[size_t(b)] - f.bandMidDb[size_t(b)];
+                ++cnt;
+            }
+            if (cnt > 0) sideMid /= double(cnt); else sideMid = -60.0;
+
+            double w = p.base[size_t(i)];
+            uint8_t algo = AlgoMS;
+            float spread = 0.f;
+            if (i == 0) {
+                w = std::min(w, 0.85);            // low is always kept fairly narrow
+            } else if (sideMid < -30.0) {         // practically mono band -> M2S
+                w = std::min(w + 0.35, 2.0);
+                algo = AlgoM2S;
+                spread = float(p.spreadMonoMs);
+            }
+            if (f.globalCorr < 0.10 && sideMid > -10.0) { // phase suspicion
+                w *= 0.7;
+                out.phaseWarnings |= uint8_t(1u << i);
+            }
+            out.widths[size_t(i)]  = float(std::clamp(w, 0.0, 2.0));
+            out.algo[size_t(i)]    = algo;
+            out.spreadMs[size_t(i)] = spread;
+        }
     }
-}
-
-inline Suggestion suggest(const Features& ft, ProfileChoice choice) {
-    Suggestion s{};
-    s.features = ft;
-
-    // ---- profile selection ----
-    Profile chosen = Profile::Pop;
-    if (choice == ProfileChoice::Auto) {
-        if (ft.bassShare > 0.2f && ft.transientDensity > 2.5f) chosen = Profile::Club;
-        else if (ft.transientDensity < 2.f && ft.msRatioDb < -6.f) chosen = Profile::Organic;
-        else chosen = Profile::Pop;
-    } else {
-        chosen = static_cast<Profile>(static_cast<int>(choice) - 1);
-    }
-    s.profile = chosen;
-    const ProfileDef& def = profileDef(chosen);
-    s.profileLabel = def.label;
-
-    // ---- crossover suggestion via spectral valleys ----
-    std::array<float, kNumXovers> freqs = def.defaults;
-    if (ft.frames > 0 && !ft.pTot.empty() && ft.binHz > 0.f) {
-        for (int i = 0; i < kNumXovers; ++i)
-            freqs[size_t(i)] = findValley(ft.pTot, ft.binHz, def.rangeLo[size_t(i)],
-                                          def.rangeHi[size_t(i)], def.defaults[size_t(i)]);
-        for (int i = 1; i < kNumXovers; ++i)
-            if (freqs[size_t(i)] < freqs[size_t(i) - 1] * 1.6f)
-                freqs[size_t(i)] = niceFreq(freqs[size_t(i) - 1] * 1.6f);
-    }
-    s.freqs = freqs;
-
-    // ---- per-band correlation / level using the suggested boundaries ----
-    std::array<float, kNumBands> bandCorr{}, bandLevelDb{};
-    if (ft.frames > 0 && !ft.pM.empty()) {
-        computeBandCorr(ft, freqs, bandCorr, bandLevelDb);
-    }
-    s.features.bandCorr = bandCorr;
-    s.features.bandLevelDb = bandLevelDb;
-
-    // ---- width / depth / PhaseLimiter ----
-    auto corrFactor = [](float c) {
-        if (c < 0.05f) return 0.5f;
-        if (c < 0.25f) return 0.7f;
-        if (c < 0.45f) return 0.85f;
-        if (c < 0.6f)  return 0.95f;
-        return 1.0f;
-    };
-    for (int i = 0; i < kNumBands; ++i) {
-        const float c = bandCorr[size_t(i)];
-        float w = def.widths[size_t(i)] * corrFactor(c);
-        if (i == 0 && c < 0.35f) w = std::min(w, 40.f);
-        s.widths[size_t(i)] = std::round(detail::clampf(w, 0.f, 200.f) / 5.f) * 5.f;
-        s.depths[size_t(i)] = def.depths[size_t(i)];
-    }
-    for (int i = 0; i < kNumBands; ++i) {
-        const bool hiWide = (i >= 3 && s.widths[size_t(i)] >= 125.f);
-        const bool weakCorr = (bandCorr[size_t(i)] < 0.1f && s.widths[size_t(i)] > 60.f);
-        s.plOn[size_t(i)] = hiWide || weakCorr;
-    }
-
-    // ---- warnings ----
-    uint32_t w = 0;
-    if (ft.globalCorr < 0.f) w |= kWarnNegativeGlobal;
-    if (bandCorr[0] < 0.15f) w |= kWarnLowUncorrelated;
-    if (ft.msRatioDb > 0.f)  w |= kWarnSideExceedsMid;
-    s.warningsMask = w;
-    return s;
-}
-
-// Interpolate current params toward a suggestion, honoring locks and amount (0..100 %).
-// Crossovers use log interpolation; a locked band protects both of its edges.
-inline CurrentParams applySuggestion(const CurrentParams& cur, const Suggestion& sug, float amountPct) {
-    CurrentParams next = cur;
-    const float a = detail::clampf(amountPct / 100.f, 0.f, 1.f);
-    if (a <= 0.f) return next;
-
-    for (int i = 0; i < kNumXovers; ++i) {
-        const bool locked = cur.lock[size_t(i)] || cur.lock[size_t(i) + 1];
-        if (locked) continue;
-        const float c = cur.freqs[size_t(i)];
-        if (c <= 0.f) { next.freqs[size_t(i)] = sug.freqs[size_t(i)]; continue; }
-        const float ratio = sug.freqs[size_t(i)] / c;
-        next.freqs[size_t(i)] = c * std::pow(ratio, a);
-    }
-    // sanitize: ascending order with minimum spacing
-    for (int i = 0; i < kNumXovers; ++i)
-        next.freqs[size_t(i)] = detail::clampf(next.freqs[size_t(i)], 20.f, 20000.f);
-    for (int i = 1; i < kNumXovers; ++i)
-        if (next.freqs[size_t(i)] < next.freqs[size_t(i) - 1] * 1.05f)
-            next.freqs[size_t(i)] = next.freqs[size_t(i) - 1] * 1.05f;
-
-    for (int i = 0; i < kNumBands; ++i) {
-        if (cur.lock[size_t(i)]) continue;
-        next.widths[size_t(i)] = std::round(detail::clampf(
-            cur.widths[size_t(i)] + (sug.widths[size_t(i)] - cur.widths[size_t(i)]) * a, 0.f, 200.f));
-        next.depths[size_t(i)] = std::round(detail::clampf(
-            cur.depths[size_t(i)] + (sug.depths[size_t(i)] - cur.depths[size_t(i)]) * a, 0.f, 100.f));
-        if (sug.plOn[size_t(i)] && a > 0.05f) next.plOn[size_t(i)] = true;
-    }
-    return next;
-}
+};
 
 } // namespace aura::ai
